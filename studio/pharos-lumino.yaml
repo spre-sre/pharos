@@ -1,0 +1,19 @@
+# Studio-local Pharos config — credential_ref_roots is rewritten at startup.
+profile: konflux
+extensions:
+  konflux: on
+  openshift: on
+  tekton: on
+sources:
+  kubernetes:
+    adapter: kubernetes
+    enabled: true
+    discover_contexts: true
+    credential_ref_roots:
+      - __STUDIO_CREDENTIALS_ROOT__
+  prometheus:
+    adapter: prometheus
+    enabled: true
+  kubearchive:
+    adapter: kubearchive
+    enabled: false

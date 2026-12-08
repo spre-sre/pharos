@@ -11,6 +11,7 @@ downloads/
 eggs/
 .eggs/
 lib/
+!studio/src/lib/
 lib64/
 parts/
 sdist/
@@ -102,6 +103,9 @@ uv.lock
 
 # Superpowers SDD scratch (ledger, briefs, reports)
 .superpowers/
+
+# Pharos Studio local run (daemon mode)
+.pharos-studio-run/
 
 # Live matrix sweep run directories
 live-matrix-runs/
