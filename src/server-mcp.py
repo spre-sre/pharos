@@ -573,6 +573,7 @@ _k8s_conn_state: Dict[str, str] = {}          # name -> "connected" | "unconnect
 _kubeconfig_dir_paths: Dict[str, tuple] = {}  # instance_name -> (original_context_name, kubeconfig_path); phase 2e-b T5
 _instance_tokens: Dict[str, Optional[str]] = {}  # instance_name -> bearer token (None = cert-auth or unregistered)
 _runtime_instances: set = set()  # names added via connect_cluster; only these are disconnect_cluster-removable
+_runtime_kubeconfig_refs: Dict[str, tuple] = {}  # name -> (kubeconfig_path, context) for fresh re-dial
 _disconnected_instances: set = set()  # tombstones: block cache write-backs from coroutines in flight at disconnect; cleared on reconnect
 
 
@@ -635,6 +636,97 @@ def _build_k8s_client_set_from_token(
         autoscaling_api=ReadOnlyK8sClient.wrap(client.AutoscalingV2Api(api_client=api_client)),
         apis_api=ReadOnlyK8sClient.wrap(client.ApisApi(api_client=api_client)),
     )
+
+
+def _reload_default_kube_config_clients() -> bool:
+    """Re-read kubeconfig from disk into module-level default API clients."""
+    global k8s_core_api, k8s_apps_api, k8s_custom_api, k8s_batch_api
+    global k8s_storage_api, k8s_autoscaling_api, k8s_networking_api
+    try:
+        client.Configuration.set_default(client.Configuration())
+        try:
+            config.load_incluster_config()
+        except config.ConfigException:
+            config.load_kube_config()
+        k8s_core_api = client.CoreV1Api()
+        k8s_apps_api = client.AppsV1Api()
+        k8s_custom_api = client.CustomObjectsApi()
+        k8s_batch_api = client.BatchV1Api()
+        k8s_storage_api = client.StorageV1Api()
+        k8s_autoscaling_api = client.AutoscalingV2Api()
+        k8s_networking_api = client.NetworkingV1Api()
+        return True
+    except Exception as exc:
+        logger.warning("Failed to reload default kubeconfig clients: %s", exc)
+        k8s_core_api = None
+        k8s_apps_api = None
+        k8s_custom_api = None
+        k8s_batch_api = None
+        k8s_storage_api = None
+        k8s_autoscaling_api = None
+        k8s_networking_api = None
+        return False
+
+
+def _fresh_clients_for_probe(source: str):
+    """Build an uncached client view for one kubernetes instance (probe / re-auth)."""
+    default_name = _source_registry.default_kubernetes_instance()
+    if source == "" or source == default_name:
+        if not _reload_default_kube_config_clients():
+            return None, default_name or "", "kubeconfig_default"
+        return _DefaultClientView(), (default_name or ""), "kubeconfig_default"
+
+    try:
+        entry = _source_registry.get(source)
+    except KeyError:
+        return None, source, "unknown"
+
+    if entry is None or entry.adapter != "kubernetes":
+        return None, source, "unknown"
+
+    if source in _runtime_kubeconfig_refs:
+        path, ctx = _runtime_kubeconfig_refs[source]
+        return _build_k8s_client_set(ctx, path), source, "runtime_connect"
+    if source in _kubeconfig_dir_paths:
+        ctx, path = _kubeconfig_dir_paths[source]
+        return _build_k8s_client_set(ctx, path), source, "discovered"
+    sc = _lumino_config.sources.get(source)
+    ctx = sc.options.get("context", source) if sc else source
+    kube = sc.options.get("kubeconfig") if sc else None
+    return _build_k8s_client_set(ctx, kube), source, "configured"
+
+
+def _auth_failure_purge(cache_key: str, source: str) -> None:
+    _namespace_cache.pop(cache_key, None)
+    _k8s_conn_state[cache_key] = "unconnected"
+    default_name = _source_registry.default_kubernetes_instance()
+    if source and source != default_name:
+        _k8s_instances.pop(source, None)
+
+
+def _api_exception_to_auth_result(exc: ApiException, cache_key: str, source: str) -> Dict[str, Any]:
+    if exc.status == 401:
+        _auth_failure_purge(cache_key, source)
+        return {
+            "authenticated": False,
+            "code": "authentication_failed",
+            "http_status": 401,
+            "message": "Cluster API rejected credentials (401).",
+        }
+    if exc.status == 403:
+        return {
+            "authenticated": False,
+            "code": "forbidden",
+            "http_status": 403,
+            "message": "Authenticated but forbidden to call cluster discovery APIs (403).",
+        }
+    _auth_failure_purge(cache_key, source)
+    return {
+        "authenticated": False,
+        "code": "unreachable",
+        "http_status": exc.status,
+        "message": f"Cluster API error ({exc.status}).",
+    }
 
 
 def _resolve_k8s(source: str):
@@ -1022,6 +1114,35 @@ async def refresh_capabilities() -> Dict[str, Any]:
 _CONNECT_CLUSTER_HINT = "kubeconfig:<path>#<context> | secret:<path> | env:<VAR>"
 
 
+def _credential_ref_roots_for_connect() -> list:
+    """Union of kubernetes credential_ref_roots from config + LUMINO_CREDENTIAL_REF_ROOTS."""
+    roots: list = []
+    seen: set = set()
+
+    def _add(items):
+        for r in items or []:
+            if not r:
+                continue
+            rp = os.path.realpath(r)
+            if rp not in seen:
+                seen.add(rp)
+                roots.append(r)
+
+    inst = _source_registry.default_kubernetes_instance()
+    if inst:
+        sc = _lumino_config.sources.get(inst)
+        if sc is not None:
+            _add(sc.options.get("credential_ref_roots"))
+    for sc in _lumino_config.sources.values():
+        if sc.adapter == "kubernetes":
+            _add(sc.options.get("credential_ref_roots"))
+    for part in os.environ.get("LUMINO_CREDENTIAL_REF_ROOTS", "").split(os.pathsep):
+        part = part.strip()
+        if part:
+            _add([part])
+    return roots
+
+
 @mcp.tool()
 async def connect_cluster(name: str, credential_ref: str) -> Dict[str, Any]:
     """Register a kubernetes cluster instance at runtime from a credential REFERENCE.
@@ -1048,7 +1169,7 @@ async def connect_cluster(name: str, credential_ref: str) -> Dict[str, Any]:
     opts = k8s_sc.options if k8s_sc is not None else {}
 
     if parsed["scheme"] in ("kubeconfig", "secret"):
-        roots = opts.get("credential_ref_roots", [])
+        roots = _credential_ref_roots_for_connect()
         ref_path = os.path.realpath(parsed["path"])
         # Path-boundary check: a root "/creds" must NOT admit a sibling
         # "/creds-evil/token" — require exact match or a real path-separator
@@ -1142,6 +1263,7 @@ async def connect_cluster(name: str, credential_ref: str) -> Dict[str, Any]:
         _k8s_instances.pop(name, None)
         _namespace_cache.pop(name, None)
         _instance_tokens.pop(name, None)
+        _runtime_kubeconfig_refs.pop(name, None)
 
     try:
         _cs = await asyncio.wait_for(
@@ -1170,6 +1292,8 @@ async def connect_cluster(name: str, credential_ref: str) -> Dict[str, Any]:
     _k8s_instances[name] = _cs
     _instance_tokens[name] = _captured_token  # None for cert-auth kubeconfig; token str for secret/env
     _runtime_instances.add(name)             # disconnect_cluster-removable
+    if _scheme == "kubeconfig":
+        _runtime_kubeconfig_refs[name] = (_parsed_copy["path"], _parsed_copy["context"])
     _disconnected_instances.discard(name)    # lift any tombstone from a prior disconnect
     _ka_revive_source(name)
 
@@ -1305,6 +1429,7 @@ async def disconnect_cluster(name: str) -> Dict[str, Any]:
     _k8s_instances.pop(name, None)
     _namespace_cache.pop(name, None)
     _instance_tokens.pop(name, None)
+    _runtime_kubeconfig_refs.pop(name, None)
     for _key in [k for k in _extension_states if k[1] == name]:
         _extension_states.pop(_key, None)
     _discovery_cache.pop(name, None)
@@ -1318,20 +1443,96 @@ async def disconnect_cluster(name: str) -> Dict[str, Any]:
 
 
 @mcp.tool()
-async def list_namespaces(source: str = "") -> Union[List[str], Dict[str, Any]]:
+async def probe_cluster_auth(source: str = "") -> Dict[str, Any]:
+    """Live cluster authentication check (re-reads kubeconfig from disk when applicable).
+
+    Unlike list_sources ``connection`` flags, this performs an uncached API dial.
+    Use to distinguish MCP reachability from valid cluster credentials.
+
+    Returns authenticated, code, http_status, message, source, credential_origin.
+  """
+    default_name = _source_registry.default_kubernetes_instance()
+    try:
+        _clients, resolved_name, origin = _fresh_clients_for_probe(source)
+    except Exception as exc:
+        exc_type = type(exc).__name__
+        msg = str(exc)
+        if "SSL" in exc_type or "CERTIFICATE" in msg.upper():
+            return {
+                "authenticated": False,
+                "code": "tls_error",
+                "message": "TLS verification failed when contacting the cluster API.",
+                "source": source or default_name or "",
+                "credential_origin": "unknown",
+            }
+        return {
+            "authenticated": False,
+            "code": "network_error",
+            "message": f"{exc_type}: {msg}",
+            "source": source or default_name or "",
+            "credential_origin": "unknown",
+        }
+
+    if _clients is None:
+        return {
+            "authenticated": False,
+            "code": "unknown_source",
+            "message": f"Unknown kubernetes instance {source!r}",
+            "source": source,
+            "credential_origin": origin,
+        }
+
+    _cache_key = default_name if (source == "" or source == default_name) else resolved_name
+
+    try:
+        _ro = ReadOnlyK8sClient.wrap(_clients.apis_api)
+        await k8s_call(_ro.get_api_versions)
+        _k8s_conn_state[_cache_key] = "connected"
+        return {
+            "authenticated": True,
+            "code": "ok",
+            "message": "Cluster API accepted credentials.",
+            "source": resolved_name,
+            "credential_origin": origin,
+        }
+    except ApiException as exc:
+        result = _api_exception_to_auth_result(exc, _cache_key, resolved_name)
+        result["source"] = resolved_name
+        result["credential_origin"] = origin
+        return result
+    except Exception as exc:
+        exc_type = type(exc).__name__
+        msg = str(exc)
+        if "SSL" in exc_type or "CERTIFICATE" in msg.upper():
+            code = "tls_error"
+        else:
+            code = "network_error"
+        _auth_failure_purge(_cache_key, resolved_name)
+        return {
+            "authenticated": False,
+            "code": code,
+            "message": msg,
+            "source": resolved_name,
+            "credential_origin": origin,
+        }
+
+
+@mcp.tool()
+async def list_namespaces(
+    source: str = "", skip_cache: bool = False,
+) -> Union[List[str], Dict[str, Any]]:
     """
     List all namespaces in the Kubernetes cluster.
 
     Args:
         source: Kubernetes instance name (default "" = the default cluster).
                 Discovered/connected instances accepted; see list_sources.
+        skip_cache: When True, bypass the namespace cache (Studio refresh / auth checks).
 
     Returns:
         List[str]: Alphabetically sorted namespace names on success.
-            Returns an EMPTY list — indistinguishable from "cluster has no namespaces" —
-            when access is denied (403/401) or the cluster is unreachable; callers must
-            not interpret an empty list as evidence of a healthy empty cluster.
-        Dict[str, Any]: Error dict with ``"error"`` key when the source is invalid.
+        Dict[str, Any]: Error dict with ``error`` and ``code`` when the source is
+            invalid or the cluster returns 401/403/TLS/network failures.
     """
     _clients, _err = _resolve_k8s(source)
     if _err:
@@ -1341,20 +1542,23 @@ async def list_namespaces(source: str = "") -> Union[List[str], Dict[str, Any]]:
     # cluster — key them identically so they share one slot.
     _default_k8s = _source_registry.default_kubernetes_instance()
     _cache_key = _default_k8s if (source == "" or source == _default_k8s) else source
+    _resolved_source = _default_k8s if (source == "" or source == _default_k8s) else source
 
-    current_time = time.time()
-    _slot = _namespace_cache.get(_cache_key)
-    if (_slot is not None and
-            current_time - _slot["timestamp"] < _NAMESPACE_CACHE_TTL):
-        logger.debug("Returning cached namespace list")
-        return _slot["namespaces"]
-
-    async with _namespace_cache_lock:
+    if not skip_cache:
         current_time = time.time()
         _slot = _namespace_cache.get(_cache_key)
         if (_slot is not None and
                 current_time - _slot["timestamp"] < _NAMESPACE_CACHE_TTL):
+            logger.debug("Returning cached namespace list")
             return _slot["namespaces"]
+
+    async with _namespace_cache_lock:
+        if not skip_cache:
+            current_time = time.time()
+            _slot = _namespace_cache.get(_cache_key)
+            if (_slot is not None and
+                    current_time - _slot["timestamp"] < _NAMESPACE_CACHE_TTL):
+                return _slot["namespaces"]
 
         try:
             logger.info("Retrieving all namespaces from Kubernetes cluster")
@@ -1363,23 +1567,24 @@ async def list_namespaces(source: str = "") -> Union[List[str], Dict[str, Any]]:
             ns_names = sorted([ns.metadata.name for ns in namespaces.items if ns.metadata and ns.metadata.name])
 
             if _cache_key not in _disconnected_instances:  # no write-back for a name disconnected mid-flight
-                _namespace_cache[_cache_key] = {"namespaces": ns_names, "timestamp": current_time}
+                _namespace_cache[_cache_key] = {"namespaces": ns_names, "timestamp": time.time()}
+                _k8s_conn_state[_cache_key] = "connected"
 
             logger.info(f"Successfully retrieved {len(ns_names)} namespaces")
             return ns_names
 
         except ApiException as e:
-            if e.status == 403:
-                logger.warning(f"Insufficient permissions to list namespaces: {e.reason}. Check RBAC configuration.")
-            elif e.status == 401:
-                logger.error(f"Authentication failed while listing namespaces: {e.reason}. Check kubeconfig.")
-            else:
-                logger.error(f"API error while listing namespaces: {e.status} - {e.reason}")
-            return []
+            result = _api_exception_to_auth_result(e, _cache_key, _resolved_source)
+            result["error"] = result.pop("message", str(e.reason))
+            return result
 
         except Exception as e:
-            logger.error(f"Unexpected error while listing namespaces: {str(e)}", exc_info=True)
-            return []
+            exc_type = type(e).__name__
+            msg = str(e)
+            logger.error(f"Unexpected error while listing namespaces: {msg}", exc_info=True)
+            if "SSL" in exc_type or "CERTIFICATE" in msg.upper():
+                return {"error": msg, "code": "tls_error"}
+            return {"error": msg, "code": "network_error"}
 
 
 async def detect_tekton_namespaces(source: str = "") -> Dict[str, List[str]]:
@@ -10881,12 +11086,13 @@ def _scan_kubeconfig_dir(cfg=None) -> None:
             registered_names.add(instance_name)
 
 
-# Populate _k8s_conn_state (default instance = "connected"; discovered = "unconnected").
+# Populate _k8s_conn_state (discovered + default start unconnected until a
+# successful dial — connect_cluster or probe_cluster_auth / list_namespaces).
 # Collision guard (F2): skip contexts whose name is already in the registry to
 # prevent add_instance ValueError from crashing the module import.
 _default_k8s = _source_registry.default_kubernetes_instance()
 if _default_k8s:
-    _k8s_conn_state[_default_k8s] = "connected"
+    _k8s_conn_state[_default_k8s] = "unconnected"
 
 _k8s_existing = {e.name for e in _source_registry.entries()}
 _k8s_default_caps = (

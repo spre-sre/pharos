@@ -97,6 +97,17 @@ Pharos MCP Server transforms how Site Reliability Engineers (SREs) and DevOps te
 - Risk assessment with configurable tolerance
 - Affected component identification
 
+### Pharos Studio (interactive UI)
+
+[Pharos Studio](studio/README.md) is a local web dashboard for exploring and running Pharos MCP tools against OpenShift/Kubernetes clusters. It is a **visual interaction layer** on top of the existing MCP server—not OpenShift Console, Grafana, or a separate analysis engine.
+
+```bash
+./scripts/run-pharos-studio.sh
+# open http://127.0.0.1:5173
+```
+
+Use `./scripts/stop-pharos-studio.sh` to stop Studio API, Vite, and Pharos on ports 3001, 5173, and 8000.
+
 ## Quick Start
 
 Get started with LUMINO in under 2 minutes:
