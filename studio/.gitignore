@@ -5,3 +5,4 @@ dist
 !.env.example
 .cluster-credentials/
 .pharos-lumino.generated.yaml
+.mcp-runtime.json

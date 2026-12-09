@@ -18,7 +18,7 @@ export function SplitPanel({
       <div className="flex items-center justify-between border-b border-[var(--color-border)] px-3 py-2">
         <h3 className="text-sm font-semibold">{title}</h3>
         <Button variant="ghost" size="sm" onClick={() => setShowRaw((s) => !s)}>
-          {showRaw ? "Report" : "Raw JSON"}
+          {showRaw ? "Readable view" : "Developer view"}
           {showRaw ? <ChevronUp className="h-3 w-3" /> : <ChevronDown className="h-3 w-3" />}
         </Button>
       </div>

@@ -8,6 +8,10 @@ import {
   type ReactNode,
 } from "react";
 import {
+  ALL_PROJECTS,
+  isValidProjectSelection,
+} from "@/lib/namespace-scope";
+import {
   callTool,
   fetchClusterInventory,
   fetchStatus,
@@ -43,7 +47,13 @@ type ClusterContextValue = {
   namespacesError: string | null;
   loadNamespaces: () => Promise<void>;
   kubearchiveAvailable: boolean;
+  /** unknown until a cluster is selected and sources are loaded */
+  kubearchiveStatus: "unknown" | "enabled" | "disabled";
   mcpConnected: boolean;
+  /** Session initialized and tools/list succeeded */
+  mcpReady: boolean;
+  /** Pharos /health succeeded (MCP may still fail) */
+  mcpHealthOk: boolean;
   clusterAuth: ClusterAuthResult | null;
   clusterAuthLoading: boolean;
   clusterAuthenticated: boolean;
@@ -104,6 +114,22 @@ export function ClusterProvider({ children }: { children: ReactNode }) {
     sessionStorage.removeItem(NS_KEY);
   }, []);
 
+  const applyDefaultProjectSelection = useCallback(
+    (loaded: string[]) => {
+      const stored = sessionStorage.getItem(NS_KEY);
+      if (
+        stored === ALL_PROJECTS ||
+        (stored && stored !== ALL_PROJECTS && loaded.includes(stored))
+      ) {
+        setNamespaceState(stored);
+        return;
+      }
+      setNamespaceState(ALL_PROJECTS);
+      sessionStorage.setItem(NS_KEY, ALL_PROJECTS);
+    },
+    [],
+  );
+
   const setNamespace = useCallback((ns: string) => {
     setNamespaceState(ns);
     if (ns) sessionStorage.setItem(NS_KEY, ns);
@@ -125,7 +151,8 @@ export function ClusterProvider({ children }: { children: ReactNode }) {
     try {
       const st = await fetchStatus();
       setStatus(st);
-      if (st.mcp.connected) {
+      const mcpUp = Boolean(st.mcp.ready ?? st.mcp.connected);
+      if (mcpUp) {
         const inv = await fetchClusterInventory(selectedClusterId ?? undefined);
         setInventory(inv);
         setSourcesPayload({
@@ -186,13 +213,14 @@ export function ClusterProvider({ children }: { children: ReactNode }) {
     [k8sSources],
   );
 
-  const kubearchiveAvailable = useMemo(() => {
-    return (
-      sourcesPayload?.sources.some(
-        (s) => s.adapter === "kubearchive" && s.state === "enabled",
-      ) ?? false
-    );
-  }, [sourcesPayload]);
+  const kubearchiveStatus = useMemo((): "unknown" | "enabled" | "disabled" => {
+    if (!selectedClusterId || !sourcesPayload) return "unknown";
+    const ka = sourcesPayload.sources.find((s) => s.adapter === "kubearchive");
+    if (!ka) return "disabled";
+    return ka.state === "enabled" ? "enabled" : "disabled";
+  }, [selectedClusterId, sourcesPayload]);
+
+  const kubearchiveAvailable = kubearchiveStatus === "enabled";
 
   const capabilitiesForSource = useCallback(
     (name: string) => {
@@ -209,7 +237,8 @@ export function ClusterProvider({ children }: { children: ReactNode }) {
   );
 
   const loadNamespaces = useCallback(async () => {
-    if (!status?.mcp.connected || !selectedCluster) return;
+    const mcpUp = Boolean(status?.mcp.ready ?? status?.mcp.connected);
+    if (!mcpUp || !selectedCluster) return;
     if (selectedCluster.status !== "authenticated") {
       setNamespacesError(
         `Cannot load projects — ${selectedCluster.displayName} is not authenticated.`,
@@ -233,9 +262,10 @@ export function ClusterProvider({ children }: { children: ReactNode }) {
         setNamespaces(data);
         if (data.length === 0) {
           setNamespacesError("No namespaces returned from the cluster API.");
-          setNamespace("");
-        } else if (!namespace || !data.includes(namespace)) {
-          setNamespace(data[0] ?? "");
+          setNamespaceState("");
+          sessionStorage.removeItem(NS_KEY);
+        } else {
+          applyDefaultProjectSelection(data);
         }
       } else if (data && typeof data === "object" && "code" in data) {
         const d = data as { error?: string; message?: string; code?: string };
@@ -256,13 +286,13 @@ export function ClusterProvider({ children }: { children: ReactNode }) {
       setNamespacesLoading(false);
     }
   }, [
+    applyDefaultProjectSelection,
     clearInvestigationState,
-    namespace,
     refreshAll,
     routingSource,
     selectedCluster,
-    setNamespace,
     status?.mcp.connected,
+    status?.mcp.ready,
   ]);
 
   useEffect(() => {
@@ -270,12 +300,17 @@ export function ClusterProvider({ children }: { children: ReactNode }) {
     else if (selectedCluster) clearInvestigationState();
   }, [selectedCluster?.id, selectedCluster?.status, loadNamespaces, clearInvestigationState, selectedCluster]);
 
-  const mcpConnected = Boolean(status?.mcp.connected);
+  const mcpReady = Boolean(status?.mcp.ready ?? status?.mcp.connected);
+  const mcpConnected = mcpReady;
+  const mcpHealthOk = Boolean(status?.health.ok);
   const clusterAuthenticated = Boolean(
     selectedCluster && selectedCluster.status === "authenticated",
   );
   const clusterInvestigationReady =
-    mcpConnected && clusterAuthenticated && Boolean(namespace);
+    mcpReady &&
+    clusterAuthenticated &&
+    !namespacesLoading &&
+    isValidProjectSelection(namespace, namespaces);
 
   const value: ClusterContextValue = {
     status,
@@ -299,7 +334,10 @@ export function ClusterProvider({ children }: { children: ReactNode }) {
     namespacesError,
     loadNamespaces,
     kubearchiveAvailable,
+    kubearchiveStatus,
     mcpConnected,
+    mcpReady,
+    mcpHealthOk,
     clusterAuth,
     clusterAuthLoading,
     clusterAuthenticated,

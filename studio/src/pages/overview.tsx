@@ -1,4 +1,7 @@
 import { Link } from "react-router-dom";
+import { InvestigationGuideCard } from "@/components/investigation-guide";
+import { getGuide } from "@/lib/investigation-guides";
+import { projectDisplayLabel } from "@/lib/namespace-scope";
 import { useState } from "react";
 import { ConnectClusterDialog } from "@/components/connect-cluster-dialog";
 import { JsonView } from "@/components/json-view";
@@ -8,45 +11,51 @@ import { useCluster } from "@/context/cluster-context";
 
 const ACTIONS = [
   {
-    title: "Investigate a Failed Pipeline",
-    desc: "Select a namespace and failed PipelineRun, run Tekton and RCA tools.",
+    title: "Pipeline Investigation",
+    desc: "Failed PipelineRuns, TaskRuns, logs, and analyze_failed_pipeline RCA.",
     to: "/pipelines",
   },
   {
-    title: "Analyze Logs",
-    desc: "Use log summarization and streaming tools on pods or pipelines.",
-    to: "/playground?category=logs",
+    title: "Log Analysis",
+    desc: "Guided pod and pipeline log tools with readable output.",
+    to: "/investigate/logs",
   },
   {
-    title: "Investigate Cluster Health",
-    desc: "Namespace overviews, constraints, and topology helpers.",
+    title: "Resource Explorer",
+    desc: "Pods, deployments, Tekton resources, and events in the current project.",
     to: "/explorer",
   },
   {
-    title: "Analyze Events",
-    desc: "Smart namespace event retrieval and progressive analysis.",
-    to: "/playground?category=events",
+    title: "Event Analysis",
+    desc: "Namespace events and progressive event tools.",
+    to: "/investigate/events",
   },
   {
-    title: "Resource Forecasting",
-    desc: "Bottleneck forecasting and what-if simulation (read-only).",
-    to: "/playground?category=predict",
+    title: "Cluster Health",
+    desc: "Namespace overview, constraints, and health helpers.",
+    to: "/investigate/health",
+  },
+  {
+    title: "Predictive Analytics",
+    desc: "Forecasting and what-if tools where enabled by Pharos.",
+    to: "/investigate/predict",
   },
   {
     title: "Certificate Health",
-    desc: "Cluster certificate checks and TLS investigations.",
-    to: "/playground?category=security",
+    desc: "TLS and cluster certificate investigations.",
+    to: "/investigate/certificates",
   },
   {
-    title: "MCP Tool Playground",
-    desc: "Execute any Pharos tool with full schema and raw JSON.",
+    title: "MCP Playground",
+    desc: "All MCP tools, schemas, and developer view for reproduction.",
     to: "/playground",
   },
 ];
 
 export function OverviewPage() {
   const {
-    mcpConnected,
+    mcpReady,
+    mcpHealthOk,
     clusterAuthenticated,
     clusterInvestigationReady,
     clusterAuth,
@@ -56,11 +65,12 @@ export function OverviewPage() {
     authenticatedClusters,
     selectedCluster,
     namespace,
-    kubearchiveAvailable,
+    kubearchiveStatus,
     namespacesError,
   } = useCluster();
   const [connectOpen, setConnectOpen] = useState(false);
   const [advanced, setAdvanced] = useState(false);
+  const workspaceGuide = getGuide("overview");
 
   return (
     <div className="w-full space-y-8">
@@ -88,12 +98,14 @@ export function OverviewPage() {
         </div>
       </div>
 
-      {!mcpConnected ? (
+      {!mcpReady ? (
         <Card className="border-amber-500/50">
           <CardHeader>
-            <CardTitle>MCP not connected</CardTitle>
+            <CardTitle>{mcpHealthOk ? "MCP not ready" : "Pharos unreachable"}</CardTitle>
             <CardDescription>
-              Run <code className="text-xs">./scripts/run-pharos-studio.sh</code> then refresh.
+              {mcpHealthOk
+                ? "Health check passed but MCP session or tools/list failed. Open MCP status in the top bar for details."
+                : "Run ./scripts/run-pharos-studio.sh or check Settings → MCP server configuration."}
               {status?.mcp.error ? ` ${status.mcp.error}` : ""}
             </CardDescription>
           </CardHeader>
@@ -113,7 +125,9 @@ export function OverviewPage() {
               {selectedCluster ? ` · ${selectedCluster.displayName}` : ""}
               {" · "}
               Project:{" "}
-              <span className="font-mono">{namespace || "none selected"}</span>
+              <span className="font-mono">
+                {namespace ? projectDisplayLabel(namespace) : "loading…"}
+              </span>
             </>
           ) : (
             <>
@@ -121,11 +135,15 @@ export function OverviewPage() {
               {" — use Connect cluster"}
             </>
           )}
-          {!kubearchiveAvailable ? " · KubeArchive off" : ""}
+          {kubearchiveStatus === "unknown"
+            ? " · KubeArchive unknown"
+            : kubearchiveStatus === "disabled"
+              ? " · KubeArchive off"
+              : " · KubeArchive on"}
         </p>
       )}
 
-      {mcpConnected && !clusterInvestigationReady ? (
+      {mcpReady && !clusterInvestigationReady ? (
         <Card className="border-amber-500/40">
           <CardHeader>
             <CardTitle className="text-base">Investigations paused</CardTitle>
@@ -142,6 +160,8 @@ export function OverviewPage() {
           {namespacesError}
         </p>
       ) : null}
+
+      <InvestigationGuideCard guide={workspaceGuide} />
 
       <div className="grid gap-4 sm:grid-cols-2 xl:grid-cols-3">
         {ACTIONS.map((a) => (

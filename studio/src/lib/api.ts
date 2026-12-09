@@ -69,23 +69,117 @@ export type ClusterAuthResult = {
   studioManaged: boolean;
 };
 
+export type ConnectivityLayer = {
+  ok: boolean;
+  label: string;
+  detail?: string;
+  error?: string;
+  latencyMs?: number;
+  httpStatus?: number;
+  configured?: boolean;
+  toolCount?: number | null;
+  serverInfo?: { name?: string; version?: string } | null;
+  protocolVersion?: string | null;
+  transport?: string;
+  cached?: boolean;
+};
+
+export type McpConnectivity = {
+  studioApi: ConnectivityLayer;
+  pharosHealth: ConnectivityLayer;
+  mcpReachable: ConnectivityLayer;
+  mcpAuth: ConnectivityLayer & { configured: boolean };
+  mcpSession: ConnectivityLayer & {
+    serverInfo: { name?: string; version?: string } | null;
+    protocolVersion: string | null;
+    transport: string;
+    cached: boolean;
+  };
+  mcpTools: ConnectivityLayer & { toolCount: number | null };
+};
+
+export type McpLastSuccess = {
+  at: string;
+  operation: string;
+  latencyMs: number;
+};
+
 export type StudioStatus = {
   pharos: {
     mcpUrl: string;
     healthUrl: string;
     authConfigured: boolean;
     authMode: string;
+    transport?: string;
+    configSource?: string;
   };
-  health: { ok: boolean; status?: number; body?: unknown; error?: string };
+  health: { ok: boolean; status?: number; body?: unknown; error?: string; latencyMs?: number };
+  connectivity?: McpConnectivity;
   mcp: {
     connected: boolean;
-    authProbe: { authenticated: boolean; status?: number; error?: string };
+    ready?: boolean;
+    authProbe: { authenticated: boolean; status?: number; error?: string; latencyMs?: number };
     serverInfo: { name?: string; version?: string } | null;
     toolCount: number | null;
     error?: string;
     sources?: ListSourcesPayload;
     capabilities?: Record<string, unknown>;
+    lastSuccess?: McpLastSuccess | null;
+    session?: {
+      transport: string;
+      protocolVersion: string | null;
+      connectedAt: string | null;
+      clientCached: boolean;
+    };
   };
+};
+
+export type McpConfigPayload = {
+  mcpUrl: string;
+  healthUrl: string;
+  authConfigured: boolean;
+  authMode: string;
+  transport: string;
+  configSource: string;
+  runtimeFile: string;
+  runtimeOverrides: { mcpUrl?: string; healthUrl?: string };
+  tokenConfigurable: boolean;
+  tokenHint: string;
+};
+
+export type DiagnosticStep = {
+  id: string;
+  layer: string;
+  label: string;
+  ok: boolean;
+  durationMs: number;
+  detail?: string;
+  error?: string;
+  httpStatus?: number;
+};
+
+export type McpConnectionTestResult = {
+  ok: boolean;
+  testedAt: string;
+  config: {
+    mcpUrl: string;
+    healthUrl: string;
+    authConfigured: boolean;
+    transport: string;
+    configSource: string;
+  };
+  steps: DiagnosticStep[];
+  failedLayer?: string;
+  serverInfo: { name?: string; version?: string } | null;
+  protocolVersion: string | null;
+  toolCount: number | null;
+  profile: string | null;
+  extensions: Array<{ name: string; configured: string; state: string }> | null;
+  listSourcesSummary: {
+    kubernetesSources: number;
+    connectedKubernetes: number;
+  } | null;
+  lastError?: string;
 };
 
 export async function fetchStatus(): Promise<StudioStatus> {
@@ -202,4 +296,40 @@ export async function disconnectClusterApi(name: string): Promise<void> {
 
 export async function resetMcpSession(): Promise<void> {
   await fetch("/api/mcp/reset", { method: "POST" });
+}
+
+export async function fetchMcpConfig(): Promise<McpConfigPayload> {
+  const res = await fetch("/api/mcp/config");
+  if (!res.ok) throw new Error(`mcp config ${res.status}`);
+  return res.json();
+}
+
+export async function updateMcpConfig(body: {
+  mcpUrl?: string;
+  healthUrl?: string;
+}): Promise<{ ok: boolean; message?: string; error?: string }> {
+  const res = await fetch("/api/mcp/config", {
+    method: "PUT",
+    headers: { "Content-Type": "application/json" },
+    body: JSON.stringify(body),
+  });
+  return res.json();
+}
+
+export async function testMcpConnection(opts?: {
+  resetSession?: boolean;
+}): Promise<McpConnectionTestResult> {
+  const res = await fetch("/api/mcp/test", {
+    method: "POST",
+    headers: { "Content-Type": "application/json" },
+    body: JSON.stringify({ resetSession: opts?.resetSession ?? false }),
+  });
+  const data = (await res.json()) as McpConnectionTestResult;
+  if (!data.steps) throw new Error(data.lastError ?? `MCP test failed (${res.status})`);
+  return data;
+}
+
+export async function reconnectMcp(): Promise<McpConnectionTestResult> {
+  const res = await fetch("/api/mcp/reconnect", { method: "POST" });
+  return res.json();
 }

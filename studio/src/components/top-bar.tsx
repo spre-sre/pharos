@@ -1,7 +1,9 @@
-import { Loader2, Plus, RefreshCw } from "lucide-react";
+import { Plus } from "lucide-react";
 import { useState } from "react";
 import { Link } from "react-router-dom";
+import { ClusterSelector, ProjectSelector } from "@/components/cluster-project-selectors";
 import { ConnectClusterDialog } from "@/components/connect-cluster-dialog";
+import { McpConnectionPanel } from "@/components/mcp-connection-panel";
 import { Button } from "@/components/ui/button";
 import { useCluster } from "@/context/cluster-context";
 import { cn } from "@/lib/utils";
@@ -38,23 +40,18 @@ function clusterStatusShort(status: string | undefined): string {
 
 export function TopBar() {
   const [connectOpen, setConnectOpen] = useState(false);
+  const [mcpPanelOpen, setMcpPanelOpen] = useState(false);
   const {
     status,
     refreshAll,
     revalidateClusterAuth,
     authenticatedClusters,
     clusters,
-    selectedClusterId,
     selectedCluster,
-    selectCluster,
-    namespace,
-    setNamespace,
-    namespaces,
-    namespacesLoading,
     namespacesError,
-    loadNamespaces,
-    kubearchiveAvailable,
-    mcpConnected,
+    kubearchiveStatus,
+    mcpReady,
+    mcpHealthOk,
     clusterAuthenticated,
     clusterAuthLoading,
     clusterAuth,
@@ -63,19 +60,37 @@ export function TopBar() {
   return (
     <>
       <header className="flex shrink-0 flex-wrap items-center gap-2 border-b border-[var(--color-border)] bg-[var(--color-card)] px-4 py-2 text-sm">
-        <div className="flex items-center gap-2 font-medium" title="Pharos MCP transport">
-          <Dot ok={mcpConnected} warn={!mcpConnected && Boolean(status?.health.ok)} />
-          MCP {mcpConnected ? "connected" : "disconnected"}
-        </div>
+        <button
+          type="button"
+          className="flex items-center gap-2 rounded px-1 font-medium hover:bg-[var(--color-accent)]"
+          title="Click for MCP connection details"
+          onClick={() => setMcpPanelOpen(true)}
+        >
+          <Dot ok={mcpReady} warn={!mcpReady && mcpHealthOk} />
+          MCP {mcpReady ? "ready" : mcpHealthOk ? "degraded" : "unreachable"}
+          {status?.mcp.toolCount != null ? (
+            <span className="text-xs font-normal text-[var(--color-muted-foreground)]">
+              · {status.mcp.toolCount} tools
+            </span>
+          ) : null}
+        </button>
 
         <div className="flex items-center gap-2 font-medium" title={clusterAuth?.message}>
-          <Dot ok={clusterAuthenticated} warn={mcpConnected && clusterAuthLoading} />
+          <Dot ok={clusterAuthenticated} warn={mcpReady && clusterAuthLoading} />
           Cluster{" "}
           {selectedCluster
             ? clusterStatusShort(selectedCluster.status)
-            : mcpConnected
+            : mcpReady
               ? "none selected"
               : "—"}
+        </div>
+
+        <div
+          className="hidden items-center gap-2 text-xs text-[var(--color-muted-foreground)] md:flex"
+          title="Authenticated clusters vs discovered groups from kubeconfig"
+        >
+          <Dot ok={authenticatedClusters.length > 0} warn={mcpReady && authenticatedClusters.length === 0} />
+          {authenticatedClusters.length} auth · {clusters.length} discovered
         </div>
 
         <Button size="sm" variant="default" onClick={() => setConnectOpen(true)}>
@@ -83,58 +98,22 @@ export function TopBar() {
         </Button>
 
         <div className="flex items-center gap-2">
-          <label className="text-[var(--color-muted-foreground)]">Cluster</label>
-          <select
-            className="max-w-[16rem] rounded border border-[var(--color-border)] bg-transparent px-2 py-1 text-xs"
-            value={selectedClusterId ?? ""}
-            disabled={!mcpConnected}
-            onChange={(e) => {
-              const id = e.target.value;
-              if (id) selectCluster(id);
-            }}
-          >
-            <option value="">Select cluster…</option>
-            {authenticatedClusters.map((c) => (
-              <option key={c.id} value={c.id}>
-                {c.displayName}
-                {c.studioManaged ? " (Studio)" : ""}
-                {c.contextCount > 1 ? ` · ${c.contextCount} ctx` : ""}
-              </option>
-            ))}
-          </select>
+          <span className="text-[var(--color-muted-foreground)]">Cluster</span>
+          <ClusterSelector />
         </div>
 
         <div className="flex min-w-[12rem] flex-1 items-center gap-2">
-          <label className="text-[var(--color-muted-foreground)]">Project</label>
-          <select
-            className="min-w-0 flex-1 rounded border border-[var(--color-border)] bg-transparent px-2 py-1 text-xs"
-            value={namespace}
-            onChange={(e) => setNamespace(e.target.value)}
-            disabled={!clusterAuthenticated || namespacesLoading}
-          >
-            {!namespace && namespaces.length === 0 ? (
-              <option value="">No project selected</option>
-            ) : null}
-            {namespaces.map((ns) => (
-              <option key={ns} value={ns}>
-                {ns}
-              </option>
-            ))}
-          </select>
-          {namespacesLoading ? <Loader2 className="h-4 w-4 animate-spin" /> : null}
-          <Button
-            variant="ghost"
-            size="icon"
-            onClick={() => void loadNamespaces()}
-            title="Reload projects from cluster API"
-            disabled={!clusterAuthenticated}
-          >
-            <RefreshCw className="h-4 w-4" />
-          </Button>
+          <span className="shrink-0 text-[var(--color-muted-foreground)]">Project</span>
+          <ProjectSelector />
         </div>
 
-        <span className="hidden text-xs text-[var(--color-muted-foreground)] lg:inline">
-          {clusters.length} cluster(s) · Archive: {kubearchiveAvailable ? "yes" : "no"}
+        <span className="hidden text-xs text-[var(--color-muted-foreground)] lg:inline" title="KubeArchive — checked after you select a cluster">
+          Archive:{" "}
+          {kubearchiveStatus === "unknown"
+            ? "—"
+            : kubearchiveStatus === "enabled"
+              ? "yes"
+              : "no"}
         </span>
 
         <Button variant="outline" size="sm" asChild>
@@ -156,13 +135,18 @@ export function TopBar() {
           {namespacesError}
         </p>
       ) : null}
-      {mcpConnected && authenticatedClusters.length === 0 ? (
+      {mcpReady && authenticatedClusters.length === 0 ? (
         <p className="border-b border-amber-500/40 bg-amber-500/10 px-4 py-1 text-xs text-amber-900 dark:text-amber-100">
           No authenticated clusters. Use <strong>Connect cluster</strong> or restore kubeconfig credentials
           (oc login). Discovered kubeconfig contexts are grouped on the Clusters page.
         </p>
       ) : null}
       <ConnectClusterDialog open={connectOpen} onClose={() => setConnectOpen(false)} />
+      <McpConnectionPanel
+        open={mcpPanelOpen}
+        onClose={() => setMcpPanelOpen(false)}
+        onUpdated={() => void refreshAll()}
+      />
     </>
   );
 }

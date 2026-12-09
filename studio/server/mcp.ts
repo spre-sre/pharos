@@ -1,24 +1,75 @@
 import { Client as McpClient } from "@modelcontextprotocol/sdk/client/index.js";
 import { StreamableHTTPClientTransport } from "@modelcontextprotocol/sdk/client/streamableHttp.js";
+import { loadRuntimeOverrides } from "./mcp-config.js";
 import { unwrapPharosPayload } from "./unwrap.js";
 
 export type PharosConnectionConfig = {
   mcpUrl: string;
   token?: string;
   healthUrl: string;
+  configSource?: "environment" | "runtime_override" | "mixed";
 };
 
 export function resolveConfig(): PharosConnectionConfig {
-  const base = process.env.PHAROS_MCP_URL ?? "http://127.0.0.1:8000/mcp";
+  const runtime = loadRuntimeOverrides();
+  const envBase = process.env.PHAROS_MCP_URL;
+  const base = runtime.mcpUrl ?? envBase ?? "http://127.0.0.1:8000/mcp";
   const mcpUrl = base.endsWith("/mcp") ? base : `${base.replace(/\/$/, "")}/mcp`;
   const origin = new URL(mcpUrl).origin;
-  const healthUrl = process.env.PHAROS_HEALTH_URL ?? `${origin}/health`;
+  const envHealth = process.env.PHAROS_HEALTH_URL;
+  const healthUrl = runtime.healthUrl ?? envHealth ?? `${origin}/health`;
   const token = (
     process.env.PHAROS_HTTP_TOKEN ??
     process.env.LUMINO_HTTP_TOKEN ??
     ""
   ).trim();
-  return { mcpUrl, token: token || undefined, healthUrl };
+
+  let configSource: PharosConnectionConfig["configSource"] = "environment";
+  if (runtime.mcpUrl || runtime.healthUrl) {
+    configSource = envBase || envHealth ? "mixed" : "runtime_override";
+  }
+
+  return { mcpUrl, token: token || undefined, healthUrl, configSource };
+}
+
+export type McpLastSuccess = {
+  at: string;
+  operation: string;
+  latencyMs: number;
+};
+
+let lastMcpSuccess: McpLastSuccess | null = null;
+
+export function recordMcpSuccess(operation: string, latencyMs: number): void {
+  lastMcpSuccess = {
+    at: new Date().toISOString(),
+    operation,
+    latencyMs,
+  };
+}
+
+export function getLastMcpSuccess(): McpLastSuccess | null {
+  return lastMcpSuccess;
+}
+
+export type McpSessionMeta = {
+  transport: "streamable-http";
+  protocolVersion: string | null;
+  connectedAt: string | null;
+  clientCached: boolean;
+};
+
+let sessionMeta: Omit<McpSessionMeta, "clientCached"> & { connectedAt: string | null } = {
+  transport: "streamable-http",
+  protocolVersion: null,
+  connectedAt: null,
+};
+
+export function getMcpSessionMeta(): McpSessionMeta {
+  return {
+    ...sessionMeta,
+    clientCached: client !== null,
+  };
 }
 
 function mcpHeaders(token?: string): Record<string, string> {
@@ -56,7 +107,9 @@ export async function probeMcpAuth(config: PharosConnectionConfig): Promise<{
   authenticated: boolean;
   status?: number;
   error?: string;
+  latencyMs?: number;
 }> {
+  const start = performance.now();
   try {
     const res = await fetch(config.mcpUrl, {
       method: "POST",
@@ -70,11 +123,13 @@ export async function probeMcpAuth(config: PharosConnectionConfig): Promise<{
     return {
       authenticated: res.status !== 401,
       status: res.status,
+      latencyMs: Math.round(performance.now() - start),
     };
   } catch (e) {
     return {
       authenticated: false,
       error: e instanceof Error ? e.message : String(e),
+      latencyMs: Math.round(performance.now() - start),
     };
   }
 }
@@ -82,9 +137,16 @@ export async function probeMcpAuth(config: PharosConnectionConfig): Promise<{
 let client: McpClient | null = null;
 let connectPromise: Promise<McpClient> | null = null;
 let connectedWithToken: string | undefined;
+let connectedWithUrl: string | undefined;
 
 export async function getMcpClient(config: PharosConnectionConfig): Promise<McpClient> {
-  if (client && connectedWithToken === config.token) return client;
+  if (
+    client &&
+    connectedWithToken === config.token &&
+    connectedWithUrl === config.mcpUrl
+  ) {
+    return client;
+  }
   if (client) resetMcpClient();
 
   if (connectPromise) return connectPromise;
@@ -100,6 +162,12 @@ export async function getMcpClient(config: PharosConnectionConfig): Promise<McpC
     await next.connect(transport);
     client = next;
     connectedWithToken = config.token;
+    connectedWithUrl = config.mcpUrl;
+    sessionMeta = {
+      transport: "streamable-http",
+      protocolVersion: transport.protocolVersion ?? null,
+      connectedAt: new Date().toISOString(),
+    };
     return next;
   })();
 
@@ -115,6 +183,12 @@ export function resetMcpClient(): void {
   client = null;
   connectPromise = null;
   connectedWithToken = undefined;
+  connectedWithUrl = undefined;
+  sessionMeta = {
+    transport: "streamable-http",
+    protocolVersion: null,
+    connectedAt: null,
+  };
 }
 
 export type McpToolDef = {
@@ -124,7 +198,9 @@ export type McpToolDef = {
 };
 
 export async function listMcpTools(c: McpClient): Promise<McpToolDef[]> {
+  const start = performance.now();
   const result = await c.listTools();
+  recordMcpSuccess("tools/list", Math.round(performance.now() - start));
   return result.tools as McpToolDef[];
 }
 
@@ -154,6 +230,8 @@ export async function callMcpTool(
   name: string,
   args: Record<string, unknown>,
 ): Promise<unknown> {
+  const start = performance.now();
   const raw = await c.callTool({ name, arguments: args });
+  recordMcpSuccess(`tools/call:${name}`, Math.round(performance.now() - start));
   return normalizeToolResult(raw);
 }

@@ -2,30 +2,61 @@ import {
   Activity,
   ChevronLeft,
   ChevronRight,
+  FileText,
+  HeartPulse,
   History,
+  LineChart,
   Moon,
   Network,
-  Plug,
   PanelLeft,
   Play,
+  Plug,
+  ScrollText,
   Settings,
+  Shield,
+  Stethoscope,
   Sun,
   Workflow,
+  Wrench,
 } from "lucide-react";
 import { useEffect, useState } from "react";
 import { NavLink, Outlet } from "react-router-dom";
 import { TopBar } from "@/components/top-bar";
 import { Button } from "@/components/ui/button";
 import { cn } from "@/lib/utils";
+import type { LucideIcon } from "lucide-react";
 
-const nav = [
-  { to: "/", label: "Overview", icon: Activity },
-  { to: "/clusters", label: "Clusters", icon: Plug },
-  { to: "/explorer", label: "Explorer", icon: Network },
-  { to: "/pipelines", label: "Pipeline Investigation", icon: Workflow },
-  { to: "/playground", label: "MCP Playground", icon: Play },
-  { to: "/history", label: "Execution History", icon: History },
-  { to: "/settings", label: "Settings", icon: Settings },
+type NavItem = { to: string; label: string; icon: LucideIcon };
+
+const NAV_SECTIONS: Array<{ title: string; items: NavItem[] }> = [
+  {
+    title: "Workspace",
+    items: [
+      { to: "/", label: "Overview", icon: Activity },
+      { to: "/clusters", label: "Clusters", icon: Plug },
+      { to: "/explorer", label: "Resource Explorer", icon: Network },
+    ],
+  },
+  {
+    title: "Investigations",
+    items: [
+      { to: "/pipelines", label: "Pipeline Investigation", icon: Workflow },
+      { to: "/investigate/logs", label: "Log Analysis", icon: ScrollText },
+      { to: "/investigate/events", label: "Event Analysis", icon: FileText },
+      { to: "/investigate/health", label: "Cluster Health", icon: HeartPulse },
+      { to: "/investigate/predict", label: "Predictive Analytics", icon: LineChart },
+      { to: "/investigate/certificates", label: "Certificate Health", icon: Shield },
+    ],
+  },
+  {
+    title: "Developer Tools",
+    items: [
+      { to: "/playground", label: "MCP Playground", icon: Play },
+      { to: "/history", label: "Execution History", icon: History },
+      { to: "/diagnostics", label: "Diagnostics", icon: Stethoscope },
+      { to: "/settings", label: "Settings", icon: Settings },
+    ],
+  },
 ];
 
 export function AppShell() {
@@ -42,7 +73,7 @@ export function AppShell() {
       <aside
         className={cn(
           "flex shrink-0 flex-col border-r border-[var(--color-border)] bg-[var(--color-card)] transition-[width]",
-          collapsed ? "w-14" : "w-56",
+          collapsed ? "w-14" : "w-60",
         )}
       >
         <div className="flex h-12 items-center gap-2 border-b border-[var(--color-border)] px-3">
@@ -58,26 +89,45 @@ export function AppShell() {
             {collapsed ? <ChevronRight className="h-4 w-4" /> : <ChevronLeft className="h-4 w-4" />}
           </Button>
         </div>
-        <nav className="flex flex-1 flex-col gap-1 p-2">
-          {nav.map(({ to, label, icon: Icon }) => (
-            <NavLink
-              key={to}
-              to={to}
-              end={to === "/"}
-              className={({ isActive }) =>
-                cn(
-                  "flex items-center gap-2 rounded-md px-2 py-2 text-sm text-[var(--color-muted-foreground)] hover:bg-[var(--color-accent)] hover:text-[var(--color-foreground)]",
-                  isActive && "bg-[var(--color-accent)] font-medium text-[var(--color-foreground)]",
-                )
-              }
-              title={label}
-            >
-              <Icon className="h-4 w-4 shrink-0" />
-              {!collapsed && <span className="truncate">{label}</span>}
-            </NavLink>
+        <nav className="flex flex-1 flex-col gap-3 overflow-y-auto p-2">
+          {NAV_SECTIONS.map((section) => (
+            <div key={section.title}>
+              {!collapsed ? (
+                <p className="mb-1 px-2 text-[10px] font-semibold uppercase tracking-wide text-[var(--color-muted-foreground)]">
+                  {section.title}
+                </p>
+              ) : (
+                <div className="my-1 border-t border-[var(--color-border)]" title={section.title} />
+              )}
+              <div className="flex flex-col gap-0.5">
+                {section.items.map(({ to, label, icon: Icon }) => (
+                  <NavLink
+                    key={to}
+                    to={to}
+                    end={to === "/"}
+                    className={({ isActive }) =>
+                      cn(
+                        "flex items-center gap-2 rounded-md px-2 py-2 text-sm text-[var(--color-muted-foreground)] hover:bg-[var(--color-accent)] hover:text-[var(--color-foreground)]",
+                        isActive &&
+                          "bg-[var(--color-accent)] font-medium text-[var(--color-foreground)]",
+                      )
+                    }
+                    title={label}
+                  >
+                    <Icon className="h-4 w-4 shrink-0" />
+                    {!collapsed && <span className="truncate">{label}</span>}
+                  </NavLink>
+                ))}
+              </div>
+            </div>
           ))}
         </nav>
         <div className="border-t border-[var(--color-border)] p-2">
+          {!collapsed ? (
+            <p className="mb-2 flex items-center gap-1 px-2 text-[10px] text-[var(--color-muted-foreground)]">
+              <Wrench className="h-3 w-3" /> Read-only Pharos MCP layer
+            </p>
+          ) : null}
           <Button
             variant="ghost"
             size={collapsed ? "icon" : "default"}

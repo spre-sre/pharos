@@ -30,7 +30,10 @@ export function HistoryPage() {
         <Card>
           <CardHeader>
             <CardTitle>Empty</CardTitle>
-            <CardDescription>Run tools from MCP Playground to populate history.</CardDescription>
+            <CardDescription>
+              Run tools from MCP Playground or guided investigations to populate history. Use entries
+              to reproduce Pharos issues in Developer view.
+            </CardDescription>
           </CardHeader>
         </Card>
       ) : (

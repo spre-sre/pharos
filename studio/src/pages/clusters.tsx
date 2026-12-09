@@ -18,7 +18,7 @@ export function ClustersPage() {
     selectCluster,
     refreshAll,
     capabilitiesForSource,
-    kubearchiveAvailable,
+    kubearchiveStatus,
     loadNamespaces,
   } = useCluster();
   const [dialog, setDialog] = useState(false);
@@ -61,7 +61,14 @@ export function ClustersPage() {
             {primary && canInvestigate ? (
               <p className="mt-1 text-xs">
                 Tekton {cap.tekton ? "✓" : "—"} · OpenShift {cap.openshift ? "✓" : "—"} ·
-                KubeArchive {kubearchiveAvailable ? "✓" : "off"}
+                KubeArchive{" "}
+                {selectedClusterId === c.id
+                  ? kubearchiveStatus === "unknown"
+                    ? "…"
+                    : kubearchiveStatus === "enabled"
+                      ? "✓"
+                      : "off"
+                  : "—"}
               </p>
             ) : null}
           </div>

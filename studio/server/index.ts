@@ -10,14 +10,15 @@ import {
   callMcpTool,
   getMcpClient,
   listMcpTools,
-  probeHealth,
-  probeMcpAuth,
   resetMcpClient,
   resolveConfig,
 } from "./mcp.js";
+import { saveRuntimeOverrides, loadRuntimeOverrides, runtimeConfigPath } from "./mcp-config.js";
+import { runMcpConnectionTest } from "./mcp-diagnostics.js";
+import { gatherMcpStatus } from "./mcp-status.js";
 import { probeClusterAuth, type ClusterAuthResult } from "./cluster-auth.js";
 import { buildClusterInventory } from "./cluster-inventory.js";
-import { fetchListSources, summarizeCapabilities } from "./sources.js";
+import { fetchListSources } from "./sources.js";
 
 loadStudioEnv();
 
@@ -26,85 +27,99 @@ const PORT = Number(process.env.STUDIO_API_PORT ?? 3001);
 
 app.use(express.json({ limit: "4mb" }));
 
-function publicConfig() {
+app.get("/api/status", async (_req, res) => {
+  try {
+    const gathered = await gatherMcpStatus();
+    res.json({
+      pharos: gathered.pharos,
+      health: gathered.health,
+      connectivity: gathered.connectivity,
+      mcp: {
+        connected: gathered.mcp.ready,
+        ready: gathered.mcp.ready,
+        authProbe: gathered.mcp.authProbe,
+        serverInfo: gathered.mcp.serverInfo,
+        toolCount: gathered.mcp.toolCount,
+        error: gathered.mcp.error,
+        sources: gathered.mcp.sources,
+        capabilities: gathered.mcp.capabilities,
+        lastSuccess: gathered.mcp.lastSuccess,
+        session: gathered.mcp.session,
+      },
+    });
+  } catch (e) {
+    res.status(500).json({
+      error: e instanceof Error ? e.message : String(e),
+    });
+  }
+});
+
+app.get("/api/mcp/config", (_req, res) => {
   const c = resolveConfig();
-  return {
+  const runtime = loadRuntimeOverrides();
+  res.json({
     mcpUrl: c.mcpUrl,
     healthUrl: c.healthUrl,
     authConfigured: Boolean(c.token),
     authMode: c.token ? "bearer" : "none",
-  };
-}
-
-app.get("/api/status", async (_req, res) => {
-  const config = resolveConfig();
-  const health = await probeHealth(config.healthUrl);
-  const mcpProbe = await probeMcpAuth(config);
-
-  let mcpConnected = false;
-  let serverInfo: { name?: string; version?: string } | null = null;
-  let toolCount: number | null = null;
-  let mcpError: string | undefined;
-
-  let sources: unknown = null;
-  let capabilities: Record<string, unknown> | null = null;
-
-  if (health.ok && mcpProbe.authenticated) {
-    try {
-      const c = await getMcpClient(config);
-      const init = c.getServerVersion();
-      serverInfo = init
-        ? { name: init.name, version: init.version }
-        : null;
-      toolCount = (await listMcpTools(c)).length;
-      mcpConnected = true;
-      try {
-        const parsed = await fetchListSources(c);
-        sources = parsed;
-        const defaultK8s = parsed.sources.find((s) => s.adapter === "kubernetes");
-        const defaultName = defaultK8s?.name ?? "";
-        capabilities = {
-          ...summarizeCapabilities(parsed, defaultName),
-          kubernetesSources: parsed.sources.filter((s) => s.adapter === "kubernetes"),
-          tektonToolsAvailable: toolCount,
-          connectedCount: parsed.sources.filter(
-            (s) => s.adapter === "kubernetes" && s.connection === "connected",
-          ).length,
-        };
-      } catch {
-        capabilities = null;
-      }
-    } catch (e) {
-      mcpError = e instanceof Error ? e.message : String(e);
-      resetMcpClient();
-    }
-  } else if (!mcpProbe.authenticated) {
-    const needsToken = mcpProbe.status === 401;
-    const noTokenConfigured = !config.token;
-    mcpError = needsToken
-      ? noTokenConfigured
-        ? "MCP requires Bearer auth but PHAROS_HTTP_TOKEN is not set on the Studio API. " +
-          "Use ./scripts/run-pharos-studio.sh or set studio/.env.local"
-        : "MCP rejected credentials (401). PHAROS_HTTP_TOKEN must match LUMINO_HTTP_TOKEN on Pharos."
-      : mcpProbe.error ?? `MCP probe failed (HTTP ${mcpProbe.status ?? "?"})`;
-  } else if (health.ok && !config.token && mcpProbe.status === 401) {
-    mcpError =
-      "Pharos is serving with authentication but Studio has no token configured.";
-  }
-
-  res.json({
-    pharos: publicConfig(),
-    health,
-    mcp: {
-      connected: mcpConnected,
-      authProbe: mcpProbe,
-      serverInfo,
-      toolCount,
-      error: mcpError,
-      sources,
-      capabilities,
-    },
+    transport: "streamable-http",
+    configSource: c.configSource ?? "environment",
+    runtimeFile: runtimeConfigPath(),
+    runtimeOverrides: runtime,
+    tokenConfigurable: false,
+    tokenHint:
+      "Set PHAROS_HTTP_TOKEN or LUMINO_HTTP_TOKEN in studio/.env.local (see ./scripts/run-pharos-studio.sh). Tokens are not stored via this API.",
   });
+});
+
+app.put("/api/mcp/config", (req, res) => {
+  const body = req.body as { mcpUrl?: string; healthUrl?: string };
+  try {
+    saveRuntimeOverrides({
+      mcpUrl: typeof body.mcpUrl === "string" ? body.mcpUrl : undefined,
+      healthUrl: typeof body.healthUrl === "string" ? body.healthUrl : undefined,
+    });
+    resetMcpClient();
+    const c = resolveConfig();
+    res.json({
+      ok: true,
+      mcpUrl: c.mcpUrl,
+      healthUrl: c.healthUrl,
+      message: "Runtime MCP targets updated. Session reset — run Test MCP Connection to verify.",
+    });
+  } catch (e) {
+    res.status(400).json({
+      ok: false,
+      error: e instanceof Error ? e.message : String(e),
+    });
+  }
+});
+
+app.post("/api/mcp/test", async (req, res) => {
+  const resetSession = req.body?.resetSession === true;
+  try {
+    const result = await runMcpConnectionTest(resolveConfig(), { resetSession });
+    res.status(result.ok ? 200 : 502).json(result);
+  } catch (e) {
+    res.status(500).json({
+      ok: false,
+      error: e instanceof Error ? e.message : String(e),
+      steps: [],
+    });
+  }
+});
+
+app.post("/api/mcp/reconnect", async (_req, res) => {
+  resetMcpClient();
+  try {
+    const result = await runMcpConnectionTest(resolveConfig(), { resetSession: true });
+    res.status(result.ok ? 200 : 502).json(result);
+  } catch (e) {
+    res.status(500).json({
+      ok: false,
+      error: e instanceof Error ? e.message : String(e),
+    });
+  }
 });
 
 app.post("/api/mcp/reset", (_req, res) => {
@@ -161,8 +176,7 @@ app.get("/api/clusters/preflight", async (_req, res) => {
     res.status(502).json({
       ok: false,
       error: e instanceof Error ? e.message : String(e),
-      restartHint:
-        "./scripts/run-pharos-studio.sh --replace",
+      restartHint: "./scripts/run-pharos-studio.sh --replace",
     });
   }
 });
@@ -249,8 +263,8 @@ app.post("/api/tools/call", async (req, res) => {
 });
 
 app.listen(PORT, "127.0.0.1", () => {
-  const cfg = publicConfig();
+  const cfg = resolveConfig();
   console.log(`Pharos Studio API on http://127.0.0.1:${PORT}`);
   console.log(`  MCP target: ${cfg.mcpUrl}`);
-  console.log(`  Bearer token: ${cfg.authConfigured ? "configured (env)" : "not set"}`);
+  console.log(`  Bearer token: ${cfg.token ? "configured (env)" : "not set"}`);
 });

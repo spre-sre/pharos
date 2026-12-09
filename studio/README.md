@@ -63,9 +63,32 @@ Browser (5173)  →  Vite /api proxy  →  Studio API (3001)  →  Pharos (8000/
 | `PHAROS_HTTP_TOKEN` / `LUMINO_HTTP_TOKEN` | unset | Bearer token for `serve_authed` |
 | `STUDIO_API_PORT` | `3001` | Studio API bind port |
 
+## Cluster and project selectors
+
+The top bar uses searchable comboboxes (not native `<select>`) for **Cluster** and **Project**.
+
+- After namespaces load, **All Projects** is selected by default (`list_namespaces` via MCP).
+- **All Projects** uses cross-namespace Pharos tools where supported (`search_resources_by_labels`, `list_recent_pipeline_runs`). Namespace-scoped tools prompt you to pick a single project — Studio never sends the sentinel value as a namespace to MCP.
+- Switching clusters clears the project list and reloads namespaces for that cluster only.
+
+## MCP connectivity and diagnostics
+
+- Click **MCP ready / degraded / unreachable** in the top bar for a live connection panel (endpoint, transport, auth, session, tools, extensions).
+- **Settings → MCP server configuration** — override MCP/health URLs (saved to `studio/.mcp-runtime.json`), run **Test MCP connection**, or **Reconnect**.
+- Status is computed on each `/api/status` request on the Studio API (health → reachability → auth → session → `tools/list`). A green `/health` alone does not imply MCP tools work.
+- Bearer tokens are configured only via env / `.env.local`, never via the browser.
+
 ## Validation
 
 See [docs/VALIDATION.md](./docs/VALIDATION.md) for OpenShift live testing notes (MCP auth, TLS, oc comparison).
+
+## Navigation
+
+- **Workspace** — Overview, Clusters, Resource Explorer (live MCP lists for the selected project).
+- **Investigations** — Guided workflows (pipelines, logs, events, health, predict, certificates) with readable results and Developer view for raw JSON.
+- **Developer Tools** — MCP Playground, Execution History, Diagnostics (MCP layer tests), Settings.
+
+Each investigation page documents required inputs, Pharos tools used, how to read results, and limitations.
 
 ## Known limitations (V01)
 

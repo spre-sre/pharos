@@ -1,5 +1,7 @@
 import { useCallback, useEffect, useMemo, useState } from "react";
 import { RefreshCw } from "lucide-react";
+import { InvestigationGuideCard } from "@/components/investigation-guide";
+import { InvestigationOnboarding } from "@/components/investigation-onboarding";
 import { PipelineLogsPanel } from "@/components/pipeline-logs-panel";
 import { PipelineStatusPanel } from "@/components/pipeline-status-panel";
 import { RcaInvestigationReport } from "@/components/rca-investigation-report";
@@ -12,9 +14,17 @@ import { callTool } from "@/lib/api";
 import { mcpSourceArg } from "@/lib/mcp-source";
 import { summarizeTaskRuns } from "@/lib/pipeline-investigation";
 import { asArray, pipelineStatusBucket } from "@/lib/mcp-result";
+import { getGuide } from "@/lib/investigation-guides";
+import {
+  flattenRecentPipelineRuns,
+  isAllProjects,
+  namespaceToolMode,
+  projectDisplayLabel,
+} from "@/lib/namespace-scope";
 
 type PrRow = {
   name?: string;
+  namespace?: string;
   status?: string;
   pipeline?: string;
   started_at?: string;
@@ -40,11 +50,13 @@ export function PipelinesPage() {
     namespace,
     selectedClusterId,
     routingSource,
-    kubearchiveAvailable,
+    kubearchiveStatus,
   } = useCluster();
+  const guide = getGuide("pipelines");
   const [filter, setFilter] = useState<Filter>("all");
   const [pipelineRuns, setPipelineRuns] = useState<PrRow[]>([]);
   const [selectedPr, setSelectedPr] = useState<string | null>(null);
+  const [selectedPrNamespace, setSelectedPrNamespace] = useState<string | null>(null);
   const [taskRuns, setTaskRuns] = useState<TrRow[]>([]);
   const [loading, setLoading] = useState(false);
   const [error, setError] = useState<string | null>(null);
@@ -58,11 +70,22 @@ export function PipelinesPage() {
     [selectedClusterId, routingSource],
   );
 
+  const allProjects = isAllProjects(namespace);
+
   const loadPipelineRuns = useCallback(async () => {
     if (!clusterInvestigationReady) return;
     setLoading(true);
     setError(null);
     try {
+      if (allProjects) {
+        const res = await callTool("list_recent_pipeline_runs", { limit: 100, ...srcArg });
+        if (res.error) {
+          setError(res.error);
+          return;
+        }
+        setPipelineRuns(flattenRecentPipelineRuns(res.result) as PrRow[]);
+        return;
+      }
       const res = await callTool("list_pipelineruns", {
         namespace,
         limit: 200,
@@ -76,7 +99,7 @@ export function PipelinesPage() {
     } finally {
       setLoading(false);
     }
-  }, [clusterInvestigationReady, namespace, srcArg]);
+  }, [allProjects, clusterInvestigationReady, namespace, srcArg]);
 
   useEffect(() => {
     void loadPipelineRuns();
@@ -89,15 +112,23 @@ export function PipelinesPage() {
 
   const taskSummary = useMemo(() => summarizeTaskRuns(taskRuns), [taskRuns]);
 
-  const selectPipelineRun = async (name: string) => {
+  const selectPipelineRun = async (name: string, prNamespace?: string) => {
+    const ns = prNamespace ?? (allProjects ? "" : namespace);
+    const needNs = namespaceToolMode(ns || namespace, "list_taskruns");
+    if (!needNs.ok || !needNs.namespace) {
+      setError(needNs.ok ? "Select a specific project for PipelineRun details." : needNs.message);
+      return;
+    }
+    const activeNs = needNs.namespace;
     setSelectedPr(name);
+    setSelectedPrNamespace(activeNs);
     setTaskRuns([]);
     setStatusDetail(null);
     setLogs(null);
     setRca(null);
 
     const tr = await callTool("list_taskruns", {
-      namespace,
+      namespace: activeNs,
       pipeline_run: name,
       ...srcArg,
     });
@@ -106,14 +137,14 @@ export function PipelinesPage() {
     const st = await callTool("get_kubernetes_resource", {
       resource_type: "pipelinerun",
       name,
-      namespace,
+      namespace: activeNs,
       output_format: "detailed",
       ...srcArg,
     });
     if (!st.error) setStatusDetail(st.result);
 
     const lg = await callTool("get_pipelinerun_logs", {
-      namespace,
+      namespace: activeNs,
       pipelinerun_name: name,
       ...srcArg,
     });
@@ -125,8 +156,14 @@ export function PipelinesPage() {
     if (!selectedPr) return;
     setRcaLoading(true);
     try {
+      const rcaNs = selectedPrNamespace ?? (allProjects ? "" : namespace);
+      const mode = namespaceToolMode(rcaNs || namespace, "analyze_failed_pipeline");
+      if (!mode.ok || !mode.namespace) {
+        setRca({ error: !mode.ok ? mode.message : "Select a PipelineRun with a namespace." });
+        return;
+      }
       const res = await callTool("analyze_failed_pipeline", {
-        namespace,
+        namespace: mode.namespace,
         pipeline_run: selectedPr,
         ...srcArg,
       });
@@ -142,10 +179,14 @@ export function PipelinesPage() {
         <div>
           <h1 className="text-xl font-semibold">Pipeline Investigation</h1>
           <p className="text-sm text-[var(--color-muted-foreground)]">
-            Namespace <span className="font-mono">{namespace}</span>
-            {!kubearchiveAvailable ? (
+            Scope <span className="font-mono">{projectDisplayLabel(namespace)}</span>
+            {kubearchiveStatus === "unknown" ? (
+              <span> · KubeArchive: select a cluster to check</span>
+            ) : kubearchiveStatus === "disabled" ? (
               <span> · KubeArchive unavailable — live resources and logs only</span>
-            ) : null}
+            ) : (
+              <span> · KubeArchive enabled</span>
+            )}
           </p>
         </div>
         <Button variant="outline" size="sm" onClick={() => void loadPipelineRuns()}>
@@ -153,6 +194,9 @@ export function PipelinesPage() {
         </Button>
       </div>
 
+      <InvestigationGuideCard guide={guide} />
+
+      <InvestigationOnboarding>
       {error ? (
         <div className="rounded-md border border-[var(--color-destructive)] px-3 py-2 text-sm">{error}</div>
       ) : null}
@@ -181,9 +225,20 @@ export function PipelinesPage() {
               rows={filtered}
               rowKey={(r) => r.name ?? ""}
               selectedKey={selectedPr ?? undefined}
-              onSelect={(r) => r.name && void selectPipelineRun(r.name)}
+              onSelect={(r) =>
+                r.name && void selectPipelineRun(r.name, r.namespace ?? (allProjects ? undefined : namespace))
+              }
               columns={[
                 { key: "n", header: "Name", render: (r) => <span className="font-mono text-xs">{r.name}</span> },
+                ...(allProjects
+                  ? [
+                      {
+                        key: "ns",
+                        header: "Namespace",
+                        render: (r: PrRow) => r.namespace ?? "—",
+                      },
+                    ]
+                  : []),
                 { key: "s", header: "Status", render: (r) => r.status ?? "—" },
                 { key: "d", header: "Duration", render: (r) => r.duration ?? "—" },
               ]}
@@ -276,6 +331,7 @@ export function PipelinesPage() {
           </Card>
         </div>
       </div>
+      </InvestigationOnboarding>
     </div>
   );
 }

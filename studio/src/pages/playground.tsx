@@ -1,6 +1,8 @@
 import { useCallback, useEffect, useMemo, useState } from "react";
 import { useSearchParams } from "react-router-dom";
 import { TOOL_CATEGORIES, categorizeTools } from "@/lib/tool-categories";
+import { InvestigationGuideCard } from "@/components/investigation-guide";
+import { StructuredMcpResult } from "@/components/structured-mcp-result";
 import { JsonView } from "@/components/json-view";
 import { SplitPanel } from "@/components/split-panel";
 import { Button } from "@/components/ui/button";
@@ -8,6 +10,8 @@ import { Card, CardContent, CardDescription, CardHeader, CardTitle } from "@/com
 import { useCluster } from "@/context/cluster-context";
 import { callTool, fetchTools, type McpTool } from "@/lib/api";
 import { appendHistory } from "@/lib/execution-history";
+import { getGuide } from "@/lib/investigation-guides";
+import { isAllProjects } from "@/lib/namespace-scope";
 
 export function PlaygroundPage() {
   const { selectedClusterId, routingSource, namespace } = useCluster();
@@ -72,7 +76,9 @@ export function PlaygroundPage() {
       if (selectedClusterId && routingSource && parsed.source === undefined) {
         parsed.source = routingSource;
       }
-      if (namespace && parsed.namespace === undefined) parsed.namespace = namespace;
+      if (namespace && !isAllProjects(namespace) && parsed.namespace === undefined) {
+        parsed.namespace = namespace;
+      }
     }
 
     const res = await callTool(selected, parsed);
@@ -105,8 +111,16 @@ export function PlaygroundPage() {
     setRunning(false);
   };
 
+  const guide = getGuide("playground");
+  const displayResult =
+    output && typeof output === "object" && output !== null && "result" in output
+      ? (output as { result?: unknown }).result
+      : output;
+
   return (
-    <div className="flex h-full min-h-0 w-full flex-col gap-4 lg:flex-row">
+    <div className="flex h-full min-h-0 w-full flex-col gap-4">
+      <InvestigationGuideCard guide={guide} />
+    <div className="flex min-h-0 flex-1 flex-col gap-4 lg:flex-row">
       <Card className="flex w-full shrink-0 flex-col lg:w-80">
         <CardHeader>
           <CardTitle>Tools</CardTitle>
@@ -170,7 +184,11 @@ export function PlaygroundPage() {
                 checked={injectContext}
                 onChange={(e) => setInjectContext(e.target.checked)}
               />
-              Inject Pharos source ({routingSource || "default"}) and namespace ({namespace}) when omitted
+              Inject Pharos source ({routingSource || "default"})
+              {namespace && !isAllProjects(namespace)
+                ? ` and namespace (${namespace})`
+                : " — namespace omitted when All Projects is selected"}{" "}
+              when omitted
             </label>
             {active?.inputSchema ? (
               <details className="text-xs">
@@ -196,7 +214,7 @@ export function PlaygroundPage() {
             err ? (
               <p className="text-sm text-[var(--color-destructive)]">{err}</p>
             ) : output ? (
-              <JsonView value={output} />
+              <StructuredMcpResult value={displayResult ?? output} />
             ) : (
               <p className="text-sm text-[var(--color-muted-foreground)]">No execution yet</p>
             )
@@ -204,6 +222,7 @@ export function PlaygroundPage() {
           raw={output}
         />
       </div>
+    </div>
     </div>
   );
 }
